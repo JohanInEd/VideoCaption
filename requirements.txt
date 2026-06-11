@@ -1,0 +1,9 @@
+# Speech-to-text with word-level timestamps (CTranslate2 Whisper port — fast on CPU, no PyTorch needed)
+faster-whisper>=1.0
+# Bundled ffmpeg binary so nothing needs to be on PATH
+imageio-ffmpeg>=0.5
+
+# --- Web UI (server.py) ---
+fastapi>=0.110
+uvicorn>=0.29
+python-multipart>=0.0.9

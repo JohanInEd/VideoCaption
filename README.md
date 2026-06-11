@@ -1,0 +1,238 @@
+# AddCaptionVideos — CapCut-style animated captions
+
+Automated pipeline that takes any video with speech and outputs the same video
+with big, bold, word-by-word animated captions: the currently spoken word
+highlights in yellow and "pops" (scales up) in perfect sync with the audio.
+
+## Architecture
+
+```
+ input.mp4
+    │
+    ├─[1] ffmpeg ──────────► audio.wav (16 kHz mono PCM)
+    │                            │
+    │                       [2] faster-whisper
+    │                            │  word_timestamps=True + VAD
+    │                            ▼
+    │                       [(0.51s–0.84s) "NEVER", (0.84s–1.02s) "GONNA", ...]
+    │                            │
+    │                       [3] page grouping (≤4 words, split on pauses/sentences)
+    │                            │
+    │                       [4] ASS generator
+    │                            │  one Dialogue event per spoken word;
+    │                            │  active word gets \1c colour + \t scale-pop
+    │                            ▼
+    │                        subs.ass
+    │                            │
+    └─[5] ffmpeg -vf ass=subs.ass  (libass burn-in)
+              -c:a copy            (original audio, untouched → perfect sync)
+              ▼
+       input_captioned.mp4
+```
+
+**Why ASS/libass instead of drawing frames in Python (MoviePy/PIL)?**
+Timing lives in the subtitle file at centisecond precision and libass renders
+inside ffmpeg's frame loop — 10–50× faster than Python compositing, immune to
+fps/VFR drift, and the styling (stroke, shadow, scale animation) is declarative.
+
+## Dependencies
+
+| Package          | Role                                                            |
+|------------------|-----------------------------------------------------------------|
+| `faster-whisper` | Whisper STT via CTranslate2 — word timestamps, runs well on CPU |
+| `imageio-ffmpeg` | Ships an ffmpeg binary (with libass) — no PATH setup needed     |
+
+```powershell
+pip install -r requirements.txt
+```
+
+A GPU is optional: pass `--device cuda` if you have CUDA + cuDNN installed.
+
+### Font
+
+The `fonts/` folder is passed to libass via `fontsdir`, so any `.ttf`/`.otf`
+dropped there is usable without installing it system-wide.
+`Montserrat-ExtraBold.ttf` is included and used by default; otherwise the
+script falls back to **Arial Black**. Override with `--font "Impact"` etc.
+
+## Usage
+
+```powershell
+# basic — auto language detection, yellow highlight, lower-third
+python add_captions.py myvideo.mp4
+
+# Spanish video, green highlight, centered, bigger model for accuracy
+python add_captions.py myvideo.mp4 --language es --highlight-color green `
+    --position center --model medium
+
+# inspect / hand-tweak the generated subtitles
+python add_captions.py myvideo.mp4 --keep-ass
+```
+
+Output defaults to `<input>_captioned.mp4`.
+
+### Main options
+
+| Flag                | Default  | Meaning                                          |
+|---------------------|----------|--------------------------------------------------|
+| `--model`           | `small`  | `tiny`/`base`/`small`/`medium`/`large-v3`        |
+| `--language`        | auto     | ISO code (`en`, `es`, ...) — skip auto-detection |
+| `--position`        | `lower`  | `lower` third or `center` of frame               |
+| `--highlight-color` | `yellow` | `yellow/green/cyan/orange/red/pink` or `#RRGGBB` |
+| `--font-scale`      | `0.055`  | font size as fraction of video height            |
+| `--max-words`       | `4`      | words per caption page                           |
+| `--pop-scale`       | `115`    | active word zooms to this %                      |
+| `--no-uppercase`    | off      | keep original casing                             |
+| `--keep-ass`        | off      | save the `.ass` subtitle file next to the output |
+
+## Web app (upload videos from the browser)
+
+```powershell
+python server.py            # starts http://127.0.0.1:8765 and opens the browser
+python server.py --host 0.0.0.0   # also reachable from your phone on the same LAN
+python server.py --port 9000 --no-browser
+```
+
+`server.py` is a FastAPI backend + static frontend (`web/`) on top of the same
+pipeline — **`add_captions.py` is reused unchanged**, executed as a subprocess
+per job so crashes stay isolated, Whisper's RAM is freed after every job, and
+cancelling is just a process kill.
+
+- **Drag & drop multiple videos** — each becomes a job; jobs queue up and run
+  one at a time (transcription is CPU-bound, parallel jobs would thrash).
+- **All CLI style options in the UI** with a live animated preview: model,
+  language, device, position, highlight color (swatches + custom picker),
+  words per page, pop scale, font size/family, uppercase.
+- **Live progress** parsed from the script's own stdout: stage banners,
+  per-segment transcription (shown live under the progress bar), detected
+  language. Encode stage shows a striped indeterminate bar.
+- **Result card**: inline video player (range-request streaming, seekable),
+  `Download video`, `Subtitles (.ass)`, delete. Jobs persist in
+  `webapp_data/jobs/<id>/` (input, output.mp4, output.ass, job.json) and are
+  restored after a server restart.
+- Cancelling a running job kills the whole worker process tree
+  (`taskkill /T` on Windows) and removes its directory.
+
+API (all JSON): `POST /api/jobs` (multipart: `file` + option fields),
+`GET /api/jobs`, `GET /api/jobs/{id}`, `DELETE /api/jobs/{id}`,
+`GET /api/jobs/{id}/video|download|ass`.
+
+> Tip: with `--model tiny`, auto-detect can mis-identify the language (it
+> heard Greek in an English TTS clip) — pick the language explicitly or use
+> `small`+ for real footage. `webapp_data/` grows with every kept job;
+> delete jobs from the UI to reclaim space.
+
+## How the animation works (stage 4 detail)
+
+For a page `NEVER GONNA GIVE YOU`, the generator emits one event per word,
+tiled over the page's lifetime:
+
+```
+Dialogue: 0,0:00:00.51,0:00:00.84,Caption,,0,0,0,,{\an5\pos(360,947)\fad(80,0)}{\1c&H00E0FF&\fscx100\fscy100\t(0,90,\fscx115\fscy115)}NEVER{\r} GONNA GIVE YOU
+Dialogue: 0,0:00:00.84,0:00:01.02,Caption,,0,0,0,,{\an5\pos(360,947)\fad(0,0)}NEVER {\1c&H00E0FF&...}GONNA{\r} GIVE YOU
+...
+```
+
+Each event starts exactly at its word's Whisper timestamp, so the yellow
+pop always lands on the spoken word. `{\r}` resets styling so the other
+words stay white with the black stroke + drop shadow from the `Caption` style.
+
+## Troubleshooting
+
+* **`pip install` fails building wheels** — you're likely on a Python version
+  too new for prebuilt `ctranslate2`/`av` wheels. Use Python 3.11/3.12.
+* **No speech detected** — the audio may be music-only; VAD filtered it out.
+* **Captions show a generic font** — put a `.ttf` in `fonts/` or pass
+  `--font` with a font installed on your system.
+* **Slow transcription** — use `--model tiny`/`base`, or `--device cuda`.
+
+---
+
+## Project status & session context (for resuming work)
+
+_Last updated: 2026-06-11 (second session: web app added). Built and verified
+end-to-end in Claude Code sessions; read this section first when resuming._
+
+### Current state — WORKING (CLI + web app)
+
+- [add_captions.py](add_captions.py) is complete and verified on this machine
+  (Windows 11, Python 3.14.0, deps installed with `pip install --user`:
+  faster-whisper 1.2.1, ctranslate2 4.8.0, imageio-ffmpeg 0.6.0).
+- End-to-end test passed: `samples/sample.mp4` (720x1280 vertical test clip —
+  Windows SAPI TTS speech over a gradient background, generated just for testing)
+  → `samples/sample_captioned.mp4`. Visual check via extracted frames
+  (`samples/frame1.png`, `frame2.png`): Montserrat ExtraBold, stroke + shadow,
+  active word yellow + popped. Output duration identical to source (9.19 s),
+  audio stream-copied bit-identical.
+- `samples/sample_captioned.ass` is kept as a reference of the generated markup.
+- `fonts/Montserrat-ExtraBold.ttf` was downloaded from the JulietaUla/Montserrat
+  GitHub repo; libass picks it up via `fontsdir` (no system install).
+- **Web app verified 2026-06-11**: [server.py](server.py) (FastAPI + uvicorn +
+  python-multipart, installed `--user`) and [web/](web/index.html) frontend.
+  Tested via API (curl) and via the browser UI (Claude preview panel):
+  upload → queue → progress (stage + per-segment transcription + detected
+  language) → done card with seekable inline player (HTTP 206 range works,
+  starlette 1.0) → downloads (`*_captioned.mp4` / `.ass`). Validation paths
+  (bad model/color/extension, non-video file) return clean 422s and clean up
+  their job dir. Mid-processing cancel kills the whole process tree (verified
+  no orphan python/ffmpeg). Restart persistence restores finished jobs from
+  `webapp_data/jobs/*/job.json`. Mobile layout (375px) checked. One demo job
+  (`d3cb6062855b`, sample.mp4) was left in `webapp_data/` on purpose.
+- `.claude/launch.json` defines the `captions-web` preview config
+  (`autoPort: true`; server.py reads the `PORT` env var as its default).
+
+### Machine-specific notes (this PC)
+
+- **NVIDIA GPU present but no CUDA runtime** (`cublas64_12.dll` missing) —
+  CTranslate2's `device="auto"` picks CUDA and then fails at encode time, so the
+  script catches that and retries on CPU automatically. Installing cuBLAS/cuDNN 12
+  would make `--device cuda` work.
+- **Console is cp1252** — printing `→` crashed Python; the script now reconfigures
+  stdout to UTF-8 at startup. Keep prints ASCII-safe anyway.
+- **No system ffmpeg on PATH** — the imageio-ffmpeg bundled binary is used for
+  everything (probe, extract, burn). `find_ffmpeg()` prefers PATH if it appears.
+- Optional: set `HF_HUB_DISABLE_SYMLINKS_WARNING=1` to silence a cosmetic
+  Hugging Face cache warning on Windows.
+
+### Key design decisions (and why)
+
+- **ASS karaoke + libass burn-in, not Python frame compositing** — timing lives in
+  the subtitle file at centisecond precision (frame-accurate at any fps, VFR-safe)
+  and renders 10–50× faster. One `Dialogue` event per spoken word; the active word
+  is wrapped in `\1c` recolour + `\t(0,90,\fscx115\fscy115)` scale pop; `{\r}`
+  resets the rest of the line to the white base style.
+- **Original audio is stream-copied** (`-c:a copy`; AAC re-encode only as a retry
+  fallback) so A/V sync cannot drift.
+- ffmpeg runs with `cwd=` the temp dir and relative paths inside `-vf ass=...`
+  to avoid Windows drive-colon escaping problems in filter arguments.
+
+### Key design decisions — web app
+
+- **Subprocess, not import**: each job runs `python -u add_captions.py ...`;
+  the verified pipeline stays untouched, model RAM is released per job, and
+  cancel = kill the process tree. Progress is parsed from its stdout
+  (`[N/5]` stage banners; `[ 1.2 -> 3.4] text` segment lines vs. the input
+  duration probed at upload give a transcription percentage).
+- **One worker thread** processes the queue sequentially (CPU-bound work).
+- Plain-files persistence (`job.json` per job dir, atomic replace), no DB.
+- Frontend is dependency-free vanilla JS/CSS; job cards update in place so
+  the inline `<video>` never resets while polling (1.2 s active / 4 s idle).
+
+### Tested lightly / not yet exercised
+
+- Only ran with `--model tiny` on clean English TTS. Real footage should use
+  `small` (default) or `medium`. With `tiny`, language auto-detect mis-fired
+  once (Greek for English TTS) — the UI language picker avoids that.
+- Untested paths: real noisy video, `--language es`, rotated phone footage
+  (rotation swap implemented in `probe_resolution`), videos longer than ~10 s,
+  `--device cuda`, web uploads of very large files (GB-range), `--host
+  0.0.0.0` phone access. (`--position center` + green highlight now verified
+  via the web UI test.)
+
+### Backlog ideas
+
+- More animation presets (karaoke fill-in, per-word background box, bounce-in).
+- SRT/VTT export alongside the video (the per-word .ass is already downloadable).
+- Keyword emphasis (specific words in a different colour), emoji support.
+- Web app: re-run a finished job with different settings (input is kept),
+  job expiry/auto-cleanup, batch-folder ingestion for the CLI.

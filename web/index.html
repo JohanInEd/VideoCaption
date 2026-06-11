@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AddCaptionVideos — CapCut-style captions</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎬</text></svg>">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header>
+  <h1><span class="logo">CC</span> AddCaptionVideos</h1>
+  <p class="tagline">Upload a video &rarr; word-by-word animated captions, burned in automatically.</p>
+</header>
+
+<main>
+
+  <!-- ======================= upload + options ======================= -->
+  <section class="card">
+    <div id="drop" tabindex="0" role="button" aria-label="Upload videos">
+      <input type="file" id="file-input" multiple hidden
+             accept="video/*,.mp4,.mov,.m4v,.mkv,.webm,.avi,.mpg,.mpeg,.wmv,.flv,.ts,.3gp">
+      <div class="drop-icon">&#11014;</div>
+      <strong>Drop videos here</strong>
+      <span class="hint">or click to browse &middot; each file becomes a captioning job</span>
+    </div>
+
+    <div id="uploads"></div>
+
+    <details id="options" open>
+      <summary>Caption style &amp; engine</summary>
+
+      <div class="opts-grid">
+        <label class="opt">
+          <span class="opt-name">Whisper model</span>
+          <select id="opt-model">
+            <option value="tiny">tiny — fastest, rough</option>
+            <option value="base">base — fast</option>
+            <option value="small" selected>small — recommended</option>
+            <option value="medium">medium — accurate, slow</option>
+            <option value="large-v3">large-v3 — best, slowest</option>
+          </select>
+        </label>
+
+        <label class="opt">
+          <span class="opt-name">Spoken language</span>
+          <select id="opt-language">
+            <option value="" selected>Auto-detect</option>
+            <option value="en">English</option>
+            <option value="es">Español</option>
+            <option value="pt">Português</option>
+            <option value="fr">Français</option>
+            <option value="de">Deutsch</option>
+            <option value="it">Italiano</option>
+            <option value="ja">日本語</option>
+            <option value="ko">한국어</option>
+            <option value="zh">中文</option>
+            <option value="ru">Русский</option>
+            <option value="ar">العربية</option>
+            <option value="hi">हिन्दी</option>
+          </select>
+        </label>
+
+        <label class="opt">
+          <span class="opt-name">Device</span>
+          <select id="opt-device">
+            <option value="auto" selected>auto (GPU if usable)</option>
+            <option value="cpu">cpu</option>
+            <option value="cuda">cuda</option>
+          </select>
+        </label>
+
+        <div class="opt">
+          <span class="opt-name">Position</span>
+          <div class="seg" id="opt-position">
+            <label><input type="radio" name="position" value="lower" checked><span>Lower third</span></label>
+            <label><input type="radio" name="position" value="center"><span>Center</span></label>
+          </div>
+        </div>
+
+        <div class="opt opt-wide">
+          <span class="opt-name">Highlight color</span>
+          <div class="swatch-row">
+            <div id="swatches"></div>
+            <label class="custom-color" title="Custom color">
+              <input type="color" id="opt-custom-color" value="#FFE000">
+              <span>custom</span>
+            </label>
+          </div>
+        </div>
+
+        <label class="opt">
+          <span class="opt-name">Words per page <output id="out-max-words">4</output></span>
+          <input type="range" id="opt-max-words" min="1" max="8" step="1" value="4">
+        </label>
+
+        <label class="opt">
+          <span class="opt-name">Word pop <output id="out-pop-scale">115%</output></span>
+          <input type="range" id="opt-pop-scale" min="100" max="150" step="5" value="115">
+        </label>
+
+        <label class="opt">
+          <span class="opt-name">Font size <output id="out-font-scale">5.5% of height</output></span>
+          <input type="range" id="opt-font-scale" min="0.03" max="0.12" step="0.005" value="0.055">
+        </label>
+
+        <label class="opt">
+          <span class="opt-name">Font family</span>
+          <input type="text" id="opt-font" placeholder="Montserrat ExtraBold (default)">
+        </label>
+
+        <label class="opt opt-check">
+          <input type="checkbox" id="opt-uppercase" checked>
+          <span class="opt-name">UPPERCASE captions</span>
+        </label>
+      </div>
+
+      <div class="preview-wrap">
+        <span class="pv-tag">style preview</span>
+        <div id="preview"></div>
+      </div>
+    </details>
+  </section>
+
+  <!-- ============================ jobs ============================== -->
+  <section id="jobs-section">
+    <h2>Jobs</h2>
+    <div id="jobs"></div>
+    <p id="empty">No jobs yet — drop a video above to get started.</p>
+  </section>
+
+</main>
+
+<div id="toast"></div>
+<script src="app.js"></script>
+</body>
+</html>

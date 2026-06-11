@@ -1,0 +1,9 @@
+# Python
+__pycache__/
+*.pyc
+
+# Web app runtime data (uploaded videos, job outputs)
+webapp_data/
+
+# Local Claude Code settings (keep launch.json, which is shared project config)
+.claude/settings.local.json
