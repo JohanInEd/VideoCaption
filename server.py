@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import queue
 import re
@@ -37,7 +38,7 @@ import webbrowser
 from pathlib import Path
 
 import uvicorn
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -98,6 +99,8 @@ class Job:
         self.input_file: str | None = None    # filenames inside the job dir
         self.output_file: str | None = None
         self.ass_file: str | None = None
+        self.words_file: str | None = None    # editable transcript JSON
+        self.edited = False                   # True once re-rendered with edits
         # runtime-only (never serialized)
         self._proc: subprocess.Popen | None = None
         self._deleted = False
@@ -112,6 +115,8 @@ class Job:
             "started": self.started, "finished": self.finished,
             "input_file": self.input_file, "output_file": self.output_file,
             "ass_file": self.ass_file, "has_ass": bool(self.ass_file),
+            "words_file": self.words_file, "has_words": bool(self.words_file),
+            "edited": self.edited,
             "log": self.log[-log_lines:] if log_lines else [],
         }
 
@@ -121,7 +126,8 @@ class Job:
                   d.get("duration"), d.get("created"))
         for k in ("status", "stage", "stage_label", "progress", "error",
                   "detected_language", "started", "finished",
-                  "input_file", "output_file", "ass_file"):
+                  "input_file", "output_file", "ass_file",
+                  "words_file", "edited"):
             if k in d:
                 setattr(job, k, d[k])
         job.log = list(d.get("log", []))[-MAX_LOG_LINES:]
@@ -243,14 +249,21 @@ def run_job(job: Job) -> None:
     jdir = JOBS_DIR / job.id
     inp = jdir / (job.input_file or "")
     outp = jdir / "output.mp4"
+    words_path = jdir / "words.json"
+    use_saved_words = job.edited and words_path.is_file()
     p = job.params
     cmd = [sys.executable, "-u", str(SCRIPT), str(inp), "-o", str(outp),
-           "--model", p["model"], "--device", p["device"],
            "--position", p["position"], "--highlight-color", p["highlight"],
            "--font-scale", str(p["font_scale"]), "--max-words", str(p["max_words"]),
            "--pop-scale", str(p["pop_scale"]), "--keep-ass"]
-    if p.get("language"):
-        cmd += ["--language", p["language"]]
+    if use_saved_words:
+        # re-render with user-edited text: no Whisper, just ASS rebuild + encode
+        cmd += ["--words-json", str(words_path)]
+    else:
+        cmd += ["--model", p["model"], "--device", p["device"],
+                "--export-words", str(words_path)]
+        if p.get("language"):
+            cmd += ["--language", p["language"]]
     if p.get("font"):
         cmd += ["--font", p["font"]]
     if not p.get("uppercase", True):
@@ -302,6 +315,7 @@ def run_job(job: Job) -> None:
             job.output_file = outp.name
             ass = outp.with_suffix(".ass")
             job.ass_file = ass.name if ass.exists() else None
+            job.words_file = words_path.name if words_path.exists() else None
         else:
             job.status = "error"
             tail = [l for l in job.log[-5:] if l.strip()]
@@ -374,6 +388,39 @@ def clean_params(model: str, language: str, device: str, position: str,
         "pop_scale": int(_clamp(pop_scale, 100, 200)),
         "uppercase": bool(uppercase),
     }
+
+
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def clean_words(payload: object) -> list[dict]:
+    """Validate an edited transcript: [{start, end, text}, ...] sorted by start."""
+    words = payload.get("words") if isinstance(payload, dict) else payload
+    if not isinstance(words, list) or not words:
+        raise HTTPException(422, "body must be {'words': [...]} with at least one word")
+    if len(words) > 8000:
+        raise HTTPException(422, "too many words (max 8000)")
+    out: list[dict] = []
+    for i, w in enumerate(words):
+        if not isinstance(w, dict):
+            raise HTTPException(422, f"word #{i} must be an object")
+        try:
+            start, end = float(w["start"]), float(w["end"])
+        except (KeyError, TypeError, ValueError):
+            raise HTTPException(422, f"word #{i} needs numeric start/end")
+        if not (math.isfinite(start) and math.isfinite(end)):
+            raise HTTPException(422, f"word #{i} has a non-finite timestamp")
+        start = max(0.0, start)
+        end = max(end, start + 0.04)
+        text = " ".join(_CTRL_RE.sub(" ", str(w.get("text", ""))).split())
+        if len(text) > 200:
+            raise HTTPException(422, f"word #{i} is too long (max 200 chars)")
+        if text:                                # silently drop emptied-out words
+            out.append({"start": round(start, 3), "end": round(end, 3), "text": text})
+    if not out:
+        raise HTTPException(422, "every word is empty — nothing to render")
+    out.sort(key=lambda d: d["start"])
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -509,6 +556,66 @@ def job_ass(job_id: str):
     job = _job_or_404(job_id)
     return _serve_file(job, job.ass_file, "application/octet-stream",
                        download_name=f"{_safe_stem(job.name)}_captioned.ass")
+
+
+@app.get("/api/jobs/{job_id}/words")
+def job_words(job_id: str, original: bool = False):
+    """The editable transcript; ?original=1 returns the pre-edit AI version."""
+    job = _job_or_404(job_id)
+    jdir = JOBS_DIR / job.id
+    path = jdir / "words.orig.json"
+    if not original or not path.is_file():
+        path = jdir / "words.json"
+    if not path.is_file():
+        raise HTTPException(404, "no transcript stored for this job")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise HTTPException(500, "stored transcript is unreadable")
+    return {"words": data.get("words", []), "edited": job.edited,
+            "duration": job.duration}
+
+
+@app.post("/api/jobs/{job_id}/words")
+def rerender_with_words(job_id: str, payload: dict = Body(...)):
+    """
+    Save a corrected transcript and queue a re-render. Whisper is skipped
+    (add_captions.py --words-json), so this is essentially encode-only.
+    The first edit backs up the AI transcript to words.orig.json.
+    """
+    job = _job_or_404(job_id)
+    with LOCK:
+        if job.status in ("queued", "processing"):
+            raise HTTPException(409, "job is still running — wait for it to finish")
+        if not job.input_file or not (JOBS_DIR / job.id / job.input_file).is_file():
+            raise HTTPException(409, "original input video is no longer stored")
+    words = clean_words(payload)
+
+    jdir = JOBS_DIR / job.id
+    words_path = jdir / "words.json"
+    orig_path = jdir / "words.orig.json"
+    try:
+        if words_path.is_file() and not orig_path.is_file():
+            shutil.copy2(words_path, orig_path)
+        words_path.write_text(json.dumps({"words": words}, ensure_ascii=False,
+                                         indent=1), encoding="utf-8")
+    except OSError as e:
+        raise HTTPException(500, f"could not store the edited transcript: {e}")
+
+    with LOCK:
+        job.status = "queued"
+        job.stage = 0
+        job.stage_label = "Waiting in queue"
+        job.progress = 0.0
+        job.error = None
+        job.started = None
+        job.finished = None
+        job.log = []
+        job.edited = True
+        job.words_file = words_path.name
+    save_job(job)
+    job_queue.put(job.id)
+    return job.to_dict(log_lines=0)
 
 
 # frontend (mounted last so /api/* wins)

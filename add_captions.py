@@ -33,11 +33,17 @@ USAGE
   python add_captions.py input.mp4
   python add_captions.py input.mp4 -o out.mp4 --model small --language es
   python add_captions.py input.mp4 --position center --highlight-color green
+
+EDIT MODE (fix the AI transcript, then re-render without re-transcribing)
+  python add_captions.py input.mp4 --export-words words.json
+  ... hand-edit words.json (text / timings / add / remove) ...
+  python add_captions.py input.mp4 --words-json words.json
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import shutil
 import subprocess
@@ -94,6 +100,9 @@ class Config:
     crf: int = 18                   # x264 quality (lower = better)
     preset: str = "medium"          # x264 speed/size tradeoff
     keep_ass: bool = False          # also save the generated .ass next to output
+    # -- transcript I/O --------------------------------------------------------
+    words_json: Path | None = None    # load words from JSON, skip Whisper entirely
+    export_words: Path | None = None  # save the word-level transcript as JSON
 
 
 @dataclass
@@ -219,6 +228,44 @@ def _transcribe_on(device: str, wav: Path, cfg: Config) -> list[Word]:
             if token and w.end > w.start:
                 words.append(Word(w.start, w.end, token))
         print(f"  [{seg.start:7.2f} -> {seg.end:7.2f}] {seg.text.strip()}")
+    return words
+
+
+# --------------------------------------------------------------------------
+# Stage 2/3 alternative — transcript JSON (the "edit mode" round-trip)
+# --------------------------------------------------------------------------
+
+def save_words_json(words: list[Word], path: Path) -> None:
+    """Persist the transcript so the text can be corrected and re-rendered later."""
+    payload = {"words": [{"start": round(w.start, 3), "end": round(w.end, 3),
+                          "text": w.text} for w in words]}
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=1),
+                    encoding="utf-8")
+
+
+def load_words_json(path: Path) -> list[Word]:
+    """
+    Read words back from an --export-words file (possibly hand-edited).
+    Lenient on purpose: entries missing fields or with non-positive spans are
+    skipped, order is restored by sorting on start time.
+    """
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        sys.exit(f"Could not read words JSON {path}: {e}")
+    items = data.get("words") if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        sys.exit(f"{path} must be a JSON list or an object with a 'words' list")
+    words: list[Word] = []
+    for it in items:
+        try:
+            start, end = float(it["start"]), float(it["end"])
+            text = str(it["text"]).strip()
+        except (TypeError, KeyError, ValueError):
+            continue
+        if text and end > start >= 0:
+            words.append(Word(start, end, text))
+    words.sort(key=lambda w: w.start)
     return words
 
 
@@ -438,6 +485,11 @@ def parse_args() -> tuple[Path, Path, Config]:
     p.add_argument("--pop-scale", type=int, default=115, help="active-word zoom %%")
     p.add_argument("--no-uppercase", action="store_true", help="keep original casing")
     p.add_argument("--keep-ass", action="store_true", help="save the .ass next to output")
+    p.add_argument("--export-words", default=None, metavar="PATH",
+                   help="save the word-level transcript as editable JSON")
+    p.add_argument("--words-json", default=None, metavar="PATH",
+                   help="skip transcription; load word timings from this JSON "
+                        "(format of --export-words) — for edited re-renders")
     a = p.parse_args()
 
     src = Path(a.input).resolve()
@@ -445,12 +497,18 @@ def parse_args() -> tuple[Path, Path, Config]:
         sys.exit(f"Input not found: {src}")
     out = Path(a.output).resolve() if a.output else src.with_name(f"{src.stem}_captioned.mp4")
 
+    words_json = Path(a.words_json).resolve() if a.words_json else None
+    if words_json and not words_json.is_file():
+        sys.exit(f"--words-json file not found: {words_json}")
+
     cfg = Config(
         model=a.model, language=a.language, device=a.device,
         position=a.position, font=a.font, font_scale=a.font_scale,
         max_words=a.max_words, pop_scale=a.pop_scale,
         uppercase=not a.no_uppercase, keep_ass=a.keep_ass,
         highlight=HIGHLIGHT_COLORS.get(a.highlight_color.lower(), a.highlight_color),
+        words_json=words_json,
+        export_words=Path(a.export_words).resolve() if a.export_words else None,
     )
     return src, out, cfg
 
@@ -466,15 +524,25 @@ def main() -> None:
         width, height = probe_resolution(ffmpeg, src)
         print(f"  {src.name}: {width}x{height}")
 
-        print(f"[2/5] Extracting audio ...")
-        wav = tmpdir / "audio.wav"
-        extract_audio(ffmpeg, src, wav)
+        # The [N/5] banners are parsed by server.py for progress — keep them
+        # even when a stage is skipped in edit-mode re-renders.
+        if cfg.words_json:
+            print(f"[2/5] Skipping audio extraction (re-render from saved transcript)")
+            print(f"[3/5] Loading words from {cfg.words_json.name} ...")
+            words = load_words_json(cfg.words_json)
+        else:
+            print(f"[2/5] Extracting audio ...")
+            wav = tmpdir / "audio.wav"
+            extract_audio(ffmpeg, src, wav)
 
-        print(f"[3/5] Transcribing (word-level timestamps) ...")
-        words = transcribe(wav, cfg)
+            print(f"[3/5] Transcribing (word-level timestamps) ...")
+            words = transcribe(wav, cfg)
         if not words:
             sys.exit("No speech detected — nothing to caption.")
         print(f"  {len(words)} words")
+        if cfg.export_words:
+            save_words_json(words, cfg.export_words)
+            print(f"  transcript saved to {cfg.export_words.name}")
 
         print(f"[4/5] Building animated subtitles ...")
         pages = group_pages(words, cfg)

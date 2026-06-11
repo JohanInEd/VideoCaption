@@ -331,28 +331,48 @@ function updateCard(entry, job) {
   err.hidden = job.status !== "error";
   if (job.status === "error") err.textContent = job.error || "Processing failed.";
 
+  // job went back to the queue (edited re-render) — clear the stale result
+  if (entry.done && job.status !== "done") {
+    entry.done = false;
+    const res = $(".result", card);
+    res.hidden = true;
+    res.innerHTML = "";
+    const ed = $(".editor", card);
+    if (ed) ed.remove();
+  }
+
   // finished result (built once so the <video> never resets while polling)
   if (job.status === "done" && !entry.done) {
     entry.done = true;
     const res = $(".result", card);
     res.hidden = false;
 
+    // ?t= busts the browser cache after a re-render (same URL, new file)
+    const v = Math.round(job.finished || 0);
     const video = document.createElement("video");
     video.controls = true;
     video.preload = "metadata";
-    video.src = `/api/jobs/${job.id}/video`;
+    video.src = `/api/jobs/${job.id}/video?t=${v}`;
 
     const row = document.createElement("div");
     row.className = "dl-row";
     const dl = document.createElement("a");
     dl.className = "btn primary";
-    dl.href = `/api/jobs/${job.id}/download`;
+    dl.href = `/api/jobs/${job.id}/download?t=${v}`;
     dl.textContent = "Download video";
     row.appendChild(dl);
+    if (job.has_words) {
+      const ed = document.createElement("button");
+      ed.className = "btn";
+      ed.textContent = "Edit text";
+      ed.title = "Fix the transcript and re-render (no re-transcription)";
+      ed.addEventListener("click", () => toggleEditor(entry));
+      row.appendChild(ed);
+    }
     if (job.has_ass) {
       const ass = document.createElement("a");
       ass.className = "btn";
-      ass.href = `/api/jobs/${job.id}/ass`;
+      ass.href = `/api/jobs/${job.id}/ass?t=${v}`;
       ass.textContent = "Subtitles (.ass)";
       row.appendChild(ass);
     }
@@ -361,11 +381,143 @@ function updateCard(entry, job) {
     const bits = [];
     if (job.started && job.finished) bits.push("done in " + fmtDur(job.finished - job.started));
     if (job.detected_language) bits.push("language: " + job.detected_language);
+    if (job.edited) bits.push("edited text");
     meta.textContent = bits.join(" · ");
     row.appendChild(meta);
 
     res.append(video, row);
   }
+}
+
+/* ----------------------------- text editor ------------------------------ */
+/* Word-level transcript editor: every word is a small input.
+   - retype a word to fix it
+   - put spaces inside one box to split its time across several words
+   - empty a box to drop that word
+   - "+ Add words at end" appends words the AI missed at the tail            */
+
+const fmtTs = s => (Math.round(s * 100) / 100) + "s";
+
+function wordInput(w) {
+  const inp = document.createElement("input");
+  inp.type = "text";
+  inp.className = "word-in";
+  inp.value = w.text;
+  inp.dataset.start = w.start;
+  inp.dataset.end = w.end;
+  inp.title = fmtTs(w.start) + " – " + fmtTs(w.end);
+  const fit = () => { inp.style.width = Math.max(2, inp.value.length + 1) + "ch"; };
+  inp.addEventListener("input", fit);
+  fit();
+  return inp;
+}
+
+/* One box containing "two words": share its time span out proportionally. */
+function splitSpan(tokens, start, end) {
+  const total = tokens.reduce((s, t) => s + t.length, 0) || tokens.length;
+  const span = Math.max(end - start, 0.05 * tokens.length);
+  const out = [];
+  let t = start;
+  for (const tok of tokens) {
+    const d = Math.max(span * (tok.length / total), 0.05);
+    out.push({ start: +t.toFixed(3), end: +(t + d).toFixed(3), text: tok });
+    t += d;
+  }
+  return out;
+}
+
+async function fetchWords(jobId, original) {
+  const res = await fetch(`/api/jobs/${jobId}/words${original ? "?original=1" : ""}`);
+  if (!res.ok) throw new Error("could not load the transcript");
+  return (await res.json()).words || [];
+}
+
+async function toggleEditor(entry) {
+  const card = entry.card;
+  const existing = $(".editor", card);
+  if (existing) { existing.remove(); return; }
+
+  const job = entry.lastJob;
+  let words;
+  try { words = await fetchWords(job.id, false); }
+  catch { toast("Could not load the transcript for this job."); return; }
+
+  const ed = document.createElement("div");
+  ed.className = "editor";
+  ed.innerHTML = `
+    <p class="ed-hint">Fix what the AI got wrong: click a word and retype it.
+      Type <b>spaces</b> inside a box to split it into several words,
+      <b>empty</b> a box to remove that word. Hover a word to see its timing.
+      Style settings stay the same; only the encode is redone.</p>
+    <div class="words-wrap"></div>
+    <div class="ed-actions">
+      <button class="btn primary ed-save" type="button">Save &amp; re-render</button>
+      <button class="btn ed-add" type="button">+ Add words at end</button>
+      <button class="btn ed-reset" type="button" title="Discard edits and reload the AI transcript">Reset to AI text</button>
+      <button class="btn ed-cancel" type="button">Cancel</button>
+    </div>`;
+
+  const wrap = $(".words-wrap", ed);
+  const fill = ws => { wrap.innerHTML = ""; for (const w of ws) wrap.appendChild(wordInput(w)); };
+  fill(words);
+
+  $(".ed-add", ed).addEventListener("click", () => {
+    const inputs = $$(".word-in", ed);
+    let start = inputs.length ? parseFloat(inputs[inputs.length - 1].dataset.end) + 0.05 : 0.1;
+    let end = start + 0.6;
+    if (job.duration) {                          // keep new words inside the video
+      start = Math.min(start, Math.max(job.duration - 0.45, 0));
+      end = Math.min(end, job.duration);
+    }
+    const inp = wordInput({ start: +start.toFixed(3), end: +end.toFixed(3), text: "" });
+    wrap.appendChild(inp);
+    inp.focus();
+  });
+
+  $(".ed-reset", ed).addEventListener("click", async () => {
+    try { fill(await fetchWords(job.id, true)); }
+    catch { toast("Could not load the original transcript."); }
+  });
+
+  $(".ed-cancel", ed).addEventListener("click", () => ed.remove());
+
+  $(".ed-save", ed).addEventListener("click", async () => {
+    const out = [];
+    for (const inp of $$(".word-in", ed)) {
+      const tokens = inp.value.trim().split(/\s+/).filter(Boolean);
+      if (!tokens.length) continue;              // emptied box = word removed
+      const start = parseFloat(inp.dataset.start);
+      const end = parseFloat(inp.dataset.end);
+      if (tokens.length === 1) out.push({ start, end, text: tokens[0] });
+      else out.push(...splitSpan(tokens, start, end));
+    }
+    if (!out.length) { toast("Add at least one word before re-rendering."); return; }
+
+    const btn = $(".ed-save", ed);
+    btn.disabled = true;
+    btn.textContent = "Queuing…";
+    try {
+      const res = await fetch(`/api/jobs/${job.id}/words`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ words: out }),
+      });
+      if (!res.ok) {
+        let msg = "re-render failed (" + res.status + ")";
+        try { msg = (await res.json()).detail || msg; } catch {}
+        throw new Error(msg);
+      }
+      ed.remove();
+      tickSoon();                                // card flips back to queued
+    } catch (e) {
+      toast(String(e.message || e));
+      btn.disabled = false;
+      btn.textContent = "Save & re-render";
+    }
+  });
+
+  $(".result", card).after(ed);
+  ed.scrollIntoView({ behavior: "smooth", block: "nearest" });
 }
 
 /* --------------------------------- misc --------------------------------- */

@@ -67,6 +67,11 @@ python add_captions.py myvideo.mp4 --language es --highlight-color green `
 
 # inspect / hand-tweak the generated subtitles
 python add_captions.py myvideo.mp4 --keep-ass
+
+# EDIT MODE: export the transcript, fix it by hand, re-render without Whisper
+python add_captions.py myvideo.mp4 --export-words words.json
+#   ... edit words.json (fix text, add/remove words, tweak timings) ...
+python add_captions.py myvideo.mp4 --words-json words.json   # ~seconds, encode only
 ```
 
 Output defaults to `<input>_captioned.mp4`.
@@ -84,6 +89,8 @@ Output defaults to `<input>_captioned.mp4`.
 | `--pop-scale`       | `115`    | active word zooms to this %                      |
 | `--no-uppercase`    | off      | keep original casing                             |
 | `--keep-ass`        | off      | save the `.ass` subtitle file next to the output |
+| `--export-words`    | —        | save the word-level transcript as editable JSON  |
+| `--words-json`      | —        | skip Whisper; render from an (edited) words JSON |
 
 ## Web app (upload videos from the browser)
 
@@ -107,15 +114,25 @@ cancelling is just a process kill.
   per-segment transcription (shown live under the progress bar), detected
   language. Encode stage shows a striped indeterminate bar.
 - **Result card**: inline video player (range-request streaming, seekable),
-  `Download video`, `Subtitles (.ass)`, delete. Jobs persist in
-  `webapp_data/jobs/<id>/` (input, output.mp4, output.ass, job.json) and are
-  restored after a server restart.
+  `Download video`, `Edit text`, `Subtitles (.ass)`, delete. Jobs persist in
+  `webapp_data/jobs/<id>/` (input, output.mp4, output.ass, words.json,
+  job.json) and are restored after a server restart.
+- **Edit text (fix the AI transcript)**: every finished job keeps its
+  word-level transcript. Click `Edit text` → each word is a small editable
+  box: retype a word to fix it, type spaces inside a box to split its time
+  across several words, empty a box to remove it, `+ Add words at end`
+  appends words Whisper missed. `Save & re-render` re-burns the video
+  **without re-transcribing** (seconds, encode-only); `Reset to AI text`
+  restores the original transcript (kept as `words.orig.json`).
 - Cancelling a running job kills the whole worker process tree
   (`taskkill /T` on Windows) and removes its directory.
 
 API (all JSON): `POST /api/jobs` (multipart: `file` + option fields),
 `GET /api/jobs`, `GET /api/jobs/{id}`, `DELETE /api/jobs/{id}`,
-`GET /api/jobs/{id}/video|download|ass`.
+`GET /api/jobs/{id}/video|download|ass`,
+`GET /api/jobs/{id}/words[?original=1]`,
+`POST /api/jobs/{id}/words` (`{"words": [{start, end, text}, ...]}` →
+queues an edited re-render).
 
 > Tip: with `--model tiny`, auto-detect can mis-identify the language (it
 > heard Greek in an English TTS clip) — pick the language explicitly or use
@@ -150,10 +167,11 @@ words stay white with the black stroke + drop shadow from the `Caption` style.
 
 ## Project status & session context (for resuming work)
 
-_Last updated: 2026-06-11 (second session: web app added). Built and verified
-end-to-end in Claude Code sessions; read this section first when resuming._
+_Last updated: 2026-06-11 (third session: transcript edit mode added). Built
+and verified end-to-end in Claude Code sessions; read this section first when
+resuming._
 
-### Current state — WORKING (CLI + web app)
+### Current state — WORKING (CLI + web app + edit mode)
 
 - [add_captions.py](add_captions.py) is complete and verified on this machine
   (Windows 11, Python 3.14.0, deps installed with `pip install --user`:
@@ -180,6 +198,20 @@ end-to-end in Claude Code sessions; read this section first when resuming._
   (`d3cb6062855b`, sample.mp4) was left in `webapp_data/` on purpose.
 - `.claude/launch.json` defines the `captions-web` preview config
   (`autoPort: true`; server.py reads the `PORT` env var as its default).
+- **Edit mode verified 2026-06-11 (third session)**: the pipeline exports the
+  word transcript (`--export-words`, server always passes it) and can render
+  from an edited JSON (`--words-json`, skips ffmpeg-extract + Whisper — a 9 s
+  clip re-renders in ~2.6 s). Server: `GET/POST /api/jobs/{id}/words`
+  (validation `clean_words`, first edit backs up `words.orig.json`, POST
+  re-queues the same job with `job.edited=True`; worker then uses
+  `--words-json`). UI: `Edit text` button on done cards → word-chip editor
+  (retype / space-splits-span proportionally by char count / empty-removes /
+  append-at-end clamped to video duration / reset-to-original). Verified in
+  the browser: edited words burned correctly (frame checks at 4.0 s + 8.8 s),
+  cache-busted `?t=` video reload, "edited text" meta, 422/404/409 error
+  paths, mobile 375 px layout. Old jobs without `words.json` simply show no
+  Edit button. Test job `57e888484d08` left in `webapp_data/` on purpose
+  (has words.json + words.orig.json).
 
 ### Machine-specific notes (this PC)
 
@@ -234,5 +266,10 @@ end-to-end in Claude Code sessions; read this section first when resuming._
 - More animation presets (karaoke fill-in, per-word background box, bounce-in).
 - SRT/VTT export alongside the video (the per-word .ass is already downloadable).
 - Keyword emphasis (specific words in a different colour), emoji support.
-- Web app: re-run a finished job with different settings (input is kept),
-  job expiry/auto-cleanup, batch-folder ingestion for the CLI.
+- Web app: re-run a finished job with different *style* settings (the
+  edited-text re-render machinery already covers most of this — POST /words
+  re-queues without Whisper; changing style on re-run would only need the
+  params to be updatable in that POST), job expiry/auto-cleanup,
+  batch-folder ingestion for the CLI.
+- Edit mode: per-word timing editing in the UI (timings are already
+  hand-editable in the exported words.json / via the API).
