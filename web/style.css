@@ -166,6 +166,33 @@ input[type="range"] { accent-color: var(--accent); width: 100%; margin: 8px 0 2p
   display: inline-block;
 }
 
+/* preview approximations of the animation presets (JS sets the colors) */
+.pv-w.kf {                              /* karaoke: gradient fill sweeps L->R */
+  -webkit-text-stroke: 0;
+  text-shadow: none;
+  color: transparent;
+  -webkit-background-clip: text;
+  background-clip: text;
+  background-size: 200% 100%;
+  animation: pv-sweep 480ms linear forwards;
+}
+@keyframes pv-sweep { from { background-position: 100% 0; } to { background-position: 0% 0; } }
+
+.pv-w.boxed {                           /* box: pill behind the active word */
+  border-radius: 0.32em;
+  padding: 0.10em 0.22em;
+  margin: -0.10em -0.22em;              /* keep the line from shifting */
+}
+
+.pv-w.bounce { animation: pv-bounce 300ms ease-out forwards; }
+@keyframes pv-bounce {
+  0%   { transform: scale(1); }
+  45%  { transform: scale(var(--pv-over, 1.3)); }
+  100% { transform: scale(var(--pv-pop, 1.15)); }
+}
+
+.opt.dim { opacity: .45; }              /* option not used by this preset */
+
 /* -------------------------------- jobs --------------------------------- */
 
 #jobs-section { margin: 30px 0 60px; }

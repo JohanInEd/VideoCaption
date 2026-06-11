@@ -2,7 +2,10 @@
 
 Automated pipeline that takes any video with speech and outputs the same video
 with big, bold, word-by-word animated captions: the currently spoken word
-highlights in yellow and "pops" (scales up) in perfect sync with the audio.
+animates in perfect sync with the audio. Four animation presets: **pop**
+(highlight colour + scale-up, default), **karaoke** (colour sweeps across the
+word), **box** (rounded pill behind the word) and **bounce** (overshoot +
+settle).
 
 ## Architecture
 
@@ -20,7 +23,7 @@ highlights in yellow and "pops" (scales up) in perfect sync with the audio.
     │                            │
     │                       [4] ASS generator
     │                            │  one Dialogue event per spoken word;
-    │                            │  active word gets \1c colour + \t scale-pop
+    │                            │  active word animated per --animation preset
     │                            ▼
     │                        subs.ass
     │                            │
@@ -65,6 +68,9 @@ python add_captions.py myvideo.mp4
 python add_captions.py myvideo.mp4 --language es --highlight-color green `
     --position center --model medium
 
+# CapCut-style background pill behind the spoken word (or: karaoke / bounce)
+python add_captions.py myvideo.mp4 --animation box
+
 # inspect / hand-tweak the generated subtitles
 python add_captions.py myvideo.mp4 --keep-ass
 
@@ -83,10 +89,11 @@ Output defaults to `<input>_captioned.mp4`.
 | `--model`           | `small`  | `tiny`/`base`/`small`/`medium`/`large-v3`        |
 | `--language`        | auto     | ISO code (`en`, `es`, ...) — skip auto-detection |
 | `--position`        | `lower`  | `lower` third or `center` of frame               |
+| `--animation`       | `pop`    | active word: `pop`/`karaoke`/`box`/`bounce`      |
 | `--highlight-color` | `yellow` | `yellow/green/cyan/orange/red/pink` or `#RRGGBB` |
 | `--font-scale`      | `0.055`  | font size as fraction of video height            |
 | `--max-words`       | `4`      | words per caption page                           |
-| `--pop-scale`       | `115`    | active word zooms to this %                      |
+| `--pop-scale`       | `115`    | active word zooms to this % (`pop`/`bounce` only)|
 | `--no-uppercase`    | off      | keep original casing                             |
 | `--keep-ass`        | off      | save the `.ass` subtitle file next to the output |
 | `--export-words`    | —        | save the word-level transcript as editable JSON  |
@@ -108,8 +115,11 @@ cancelling is just a process kill.
 - **Drag & drop multiple videos** — each becomes a job; jobs queue up and run
   one at a time (transcription is CPU-bound, parallel jobs would thrash).
 - **All CLI style options in the UI** with a live animated preview: model,
-  language, device, position, highlight color (swatches + custom picker),
-  words per page, pop scale, font size/family, uppercase.
+  language, device, position, animation preset (the preview approximates
+  pop/karaoke/box/bounce, and options a preset ignores grey out), highlight
+  color (swatches + custom picker), words per page, pop scale, font
+  size/family, uppercase. The chosen preset shows as a chip on the job card
+  and is reused by edited-text re-renders.
 - **Live progress** parsed from the script's own stdout: stage banners,
   per-segment transcription (shown live under the progress bar), detected
   language. Encode stage shows a striped indeterminate bar.
@@ -150,9 +160,28 @@ Dialogue: 0,0:00:00.84,0:00:01.02,Caption,,0,0,0,,{\an5\pos(360,947)\fad(0,0)}NE
 ...
 ```
 
-Each event starts exactly at its word's Whisper timestamp, so the yellow
-pop always lands on the spoken word. `{\r}` resets styling so the other
-words stay white with the black stroke + drop shadow from the `Caption` style.
+Each event starts exactly at its word's Whisper timestamp, so the animation
+always lands on the spoken word. `{\r}` resets styling so the other words
+stay white with the black stroke + drop shadow from the `Caption` style.
+
+Each `--animation` preset is just a different override-tag template around
+the active word (see `style_word()` / `build_ass()`; reference outputs in
+`samples/anim_*.ass`):
+
+* **pop** (shown above) — `\1c` recolour + `\t` scale 100→`pop_scale`%.
+* **karaoke** — `{\1c<hl>\2c&HFFFFFF&\kf<duration-cs>}WORD{\r\k0}`: libass
+  sweeps the fill from secondary (white) to primary (highlight) over the
+  word's spoken duration; the trailing `\k0` closes the karaoke syllable so
+  later words don't join the sweep, and already-spoken words keep `\1c<hl>`
+  (they stay filled, like real karaoke).
+* **box** — the text line is plain on layer 1; a second layer-0 event repeats
+  the same line with every word invisible (`\alpha&HFF&`) except the active
+  one, drawn as `{\alpha&H00&\1c<hl>\3c<hl>\bord<pad>\shad0}`: fill + fat
+  outline merge into a rounded pill that sits exactly behind the word
+  (identical line metrics on both layers).
+* **bounce** — chained transforms
+  `\t(0,90,\fscx130…)\t(90,220,\fscx115…)`: overshoot ~15% past
+  `pop_scale`, then settle.
 
 ## Troubleshooting
 
@@ -167,11 +196,11 @@ words stay white with the black stroke + drop shadow from the `Caption` style.
 
 ## Project status & session context (for resuming work)
 
-_Last updated: 2026-06-11 (third session: transcript edit mode added). Built
+_Last updated: 2026-06-11 (fourth session: animation presets added). Built
 and verified end-to-end in Claude Code sessions; read this section first when
 resuming._
 
-### Current state — WORKING (CLI + web app + edit mode)
+### Current state — WORKING (CLI + web app + edit mode + animation presets)
 
 - [add_captions.py](add_captions.py) is complete and verified on this machine
   (Windows 11, Python 3.14.0, deps installed with `pip install --user`:
@@ -212,6 +241,26 @@ resuming._
   paths, mobile 375 px layout. Old jobs without `words.json` simply show no
   Edit button. Test job `57e888484d08` left in `webapp_data/` on purpose
   (has words.json + words.orig.json).
+- **Animation presets verified 2026-06-11 (fourth session)**: `--animation
+  pop|karaoke|box|bounce` (argparse-validated, default pop), threaded through
+  `Config` into `build_ass()`/`style_word()`; `[N/5]` stage banners untouched.
+  All four rendered from `samples/sample.mp4` (tiny/en/cpu; pop transcribed
+  once with `--export-words`, the rest re-rendered via `--words-json`) and
+  frame-checked: karaoke sweep progresses across "AMAZING" (frames at 3.55 /
+  3.66 / 3.80 s), box pill hugs the word with rounded corners, bounce visibly
+  overshoots at +90 ms vs settled. Markup references kept in
+  `samples/anim_{karaoke,box,bounce}.ass`. Server: `animation` form field
+  validated against `ANIMATIONS` (bad value → 422), stored in job params,
+  passed as `--animation` for both fresh runs and edited re-renders. Web UI
+  verified in the browser preview: "Word animation" dropdown, preset-aware
+  style preview (karaoke = gradient `background-clip:text` sweep, box = pill
+  span, bounce = CSS keyframes with `--pv-pop`/`--pv-over` vars), "Word pop"
+  slider greys out for karaoke/box, job chip `anim <preset>` (pop % chip
+  hidden for presets that ignore it; legacy jobs without the param show
+  `anim pop`). Browser flow tested: upload with box → pill burned in; Edit
+  text "tricks"→"tips" → re-render skipped Whisper and kept the box preset
+  (frame-checked at 4.0 s). Box demo job `2b51231ee0f1` left in
+  `webapp_data/`.
 
 ### Machine-specific notes (this PC)
 
@@ -231,8 +280,13 @@ resuming._
 - **ASS karaoke + libass burn-in, not Python frame compositing** — timing lives in
   the subtitle file at centisecond precision (frame-accurate at any fps, VFR-safe)
   and renders 10–50× faster. One `Dialogue` event per spoken word; the active word
-  is wrapped in `\1c` recolour + `\t(0,90,\fscx115\fscy115)` scale pop; `{\r}`
-  resets the rest of the line to the white base style.
+  is wrapped in the override tags of the `--animation` preset (see "How the
+  animation works" above); `{\r}` resets the rest of the line to the white base
+  style. Preset gotchas learned: a `\kf` syllable runs to the *next* karaoke tag,
+  so the active word needs a trailing `\k0` or later words join the sweep; there
+  is no inline BorderStyle override, so the box pill is a second layer-0 event
+  (invisible line + fat `\bord` on the active word) instead of BorderStyle 3 —
+  rounded corners and the text keeps its stroke/shadow.
 - **Original audio is stream-copied** (`-c:a copy`; AAC re-encode only as a retry
   fallback) so A/V sync cannot drift.
 - ffmpeg runs with `cwd=` the temp dir and relative paths inside `-vf ass=...`
@@ -263,7 +317,8 @@ resuming._
 
 ### Backlog ideas
 
-- More animation presets (karaoke fill-in, per-word background box, bounce-in).
+- More animation presets (slide-in, shake, fade-per-word; the `style_word()` /
+  `ANIMATIONS` plumbing makes new ones cheap — karaoke/box/bounce done 2026-06-11).
 - SRT/VTT export alongside the video (the per-word .ass is already downloadable).
 - Keyword emphasis (specific words in a different colour), emoji support.
 - Web app: re-run a finished job with different *style* settings (the

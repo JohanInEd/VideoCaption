@@ -42,7 +42,7 @@ from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from add_captions import HIGHLIGHT_COLORS, find_ffmpeg
+from add_captions import ANIMATIONS, HIGHLIGHT_COLORS, find_ffmpeg
 
 ROOT = Path(__file__).resolve().parent
 SCRIPT = ROOT / "add_captions.py"
@@ -254,6 +254,7 @@ def run_job(job: Job) -> None:
     p = job.params
     cmd = [sys.executable, "-u", str(SCRIPT), str(inp), "-o", str(outp),
            "--position", p["position"], "--highlight-color", p["highlight"],
+           "--animation", p.get("animation", "pop"),   # .get(): pre-preset jobs
            "--font-scale", str(p["font_scale"]), "--max-words", str(p["max_words"]),
            "--pop-scale", str(p["pop_scale"]), "--keep-ass"]
     if use_saved_words:
@@ -351,7 +352,7 @@ def _clamp(v: float, lo: float, hi: float) -> float:
 
 
 def clean_params(model: str, language: str, device: str, position: str,
-                 highlight: str, font: str, font_scale: float,
+                 animation: str, highlight: str, font: str, font_scale: float,
                  max_words: int, pop_scale: int, uppercase: bool) -> dict:
     if model not in MODELS:
         raise HTTPException(422, f"model must be one of {MODELS}")
@@ -359,6 +360,8 @@ def clean_params(model: str, language: str, device: str, position: str,
         raise HTTPException(422, f"device must be one of {DEVICES}")
     if position not in POSITIONS:
         raise HTTPException(422, f"position must be one of {POSITIONS}")
+    if animation not in ANIMATIONS:
+        raise HTTPException(422, f"animation must be one of {ANIMATIONS}")
 
     language = language.strip().lower()
     if language in ("", "auto"):
@@ -382,7 +385,8 @@ def clean_params(model: str, language: str, device: str, position: str,
 
     return {
         "model": model, "language": language, "device": device,
-        "position": position, "highlight": hl, "font": font,
+        "position": position, "animation": animation,
+        "highlight": hl, "font": font,
         "font_scale": round(_clamp(font_scale, 0.02, 0.15), 4),
         "max_words": int(_clamp(max_words, 1, 10)),
         "pop_scale": int(_clamp(pop_scale, 100, 200)),
@@ -449,14 +453,16 @@ def create_job(file: UploadFile = File(...),
                language: str = Form(""),
                device: str = Form("auto"),
                position: str = Form("lower"),
+               animation: str = Form("pop"),
                highlight: str = Form("yellow"),
                font: str = Form(""),
                font_scale: float = Form(0.055),
                max_words: int = Form(4),
                pop_scale: int = Form(115),
                uppercase: bool = Form(True)):
-    params = clean_params(model, language, device, position, highlight,
-                          font, font_scale, max_words, pop_scale, uppercase)
+    params = clean_params(model, language, device, position, animation,
+                          highlight, font, font_scale, max_words, pop_scale,
+                          uppercase)
     name = Path(file.filename or "video.mp4").name
     ext = Path(name).suffix.lower()
     if ext not in VIDEO_EXTS:

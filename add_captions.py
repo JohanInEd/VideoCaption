@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""
+r"""
 add_captions.py — Automated "CapCut-style" animated captions for any video.
 
 PIPELINE (5 stages)
@@ -14,8 +14,10 @@ PIPELINE (5 stages)
                         classic CapCut look of 3-5 big words at a time.
   4. ASS GENERATION     For every spoken word we emit one ASS Dialogue event
                         that shows the whole page, with the *active* word
-                        wrapped in override tags: highlight colour + a
-                        \t() scale transform that "pops" it to ~115% in 90 ms.
+                        wrapped in the override tags of the chosen --animation
+                        preset: "pop" (recolour + scale, default), "karaoke"
+                        (\kf colour sweep), "box" (pill behind the word on a
+                        lower layer) or "bounce" (overshoot + settle).
                         Because each event starts exactly at the word's
                         timestamp, highlighting is sample-accurate.
   5. COMPOSITING        ffmpeg burns the ASS track onto the video with libass
@@ -66,6 +68,13 @@ HIGHLIGHT_COLORS = {
     "pink":    "#FF4FA3",
 }
 
+#: Active-word animation presets (each is a different ASS template in build_ass):
+#:   pop     — recolour + quick scale-up (the original behaviour)
+#:   karaoke — the highlight colour sweeps across the word over its duration
+#:   box     — a rounded pill in the highlight colour appears behind the word
+#:   bounce  — scale overshoots past the target, then settles (springy pop)
+ANIMATIONS = ("pop", "karaoke", "box", "bounce")
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 FONTS_DIR = SCRIPT_DIR / "fonts"          # drop .ttf/.otf files here
 
@@ -91,6 +100,7 @@ class Config:
     font_scale: float = 0.055       # font size as fraction of video height
     uppercase: bool = True          # CapCut captions are usually ALL CAPS
     # -- animation -----------------------------------------------------------
+    animation: str = "pop"          # active-word preset, one of ANIMATIONS
     highlight: str = "#FFE000"      # active-word colour (RGB hex)
     pop_scale: int = 115            # active word grows to this % ...
     pop_ms: int = 90                # ... over this many milliseconds
@@ -343,6 +353,49 @@ def pick_font(cfg: Config) -> str:
     return "Arial Black"   # ubiquitous on Windows; libass picks a default elsewhere
 
 
+def style_word(token: str, j: int, i: int, active: Word, hl: str, cfg: Config) -> str:
+    """
+    Wrap one word of the text line in the override tags of the chosen
+    animation preset. `j` is this word's index, `i` the active word's index.
+
+      pop      active word: recolour + \\t scale 100->pop_scale over pop_ms.
+      karaoke  active word: \\kf karaoke fill — the fill colour (\\1c =
+               highlight) sweeps over the resting colour (\\2c = white) for
+               the word's spoken duration; the trailing \\k0 closes the
+               syllable so following words don't join the sweep. Words
+               already spoken (j < i) stay filled, like real karaoke.
+      box      text layer is completely plain — the pill behind the active
+               word is a separate lower-layer event (see build_ass).
+      bounce   like pop but overshoots ~15% past pop_scale, then settles.
+    """
+    if cfg.animation == "karaoke":
+        if j < i:
+            return f"{{\\1c{hl}}}{token}{{\\r}}"
+        if j == i:
+            dur_cs = max(1, round((active.end - active.start) * 100))
+            return f"{{\\1c{hl}\\2c&HFFFFFF&\\kf{dur_cs}}}{token}{{\\r\\k0}}"
+        return token
+
+    if cfg.animation == "box" or j != i:
+        return token
+
+    if cfg.animation == "bounce":
+        over = min(cfg.pop_scale + 15, 220)
+        up = max(50, cfg.pop_ms)
+        return (
+            f"{{\\1c{hl}\\fscx100\\fscy100"
+            f"\\t(0,{up},\\fscx{over}\\fscy{over})"
+            f"\\t({up},{up + 130},\\fscx{cfg.pop_scale}\\fscy{cfg.pop_scale})}}"
+            f"{token}{{\\r}}"
+        )
+
+    return (                                    # "pop" (default)
+        f"{{\\1c{hl}\\fscx100\\fscy100"
+        f"\\t(0,{cfg.pop_ms},\\fscx{cfg.pop_scale}\\fscy{cfg.pop_scale})}}"
+        f"{token}{{\\r}}"
+    )
+
+
 def build_ass(pages: list[Page], width: int, height: int, cfg: Config) -> str:
     """
     Emit the complete ASS document.
@@ -352,10 +405,16 @@ def build_ass(pages: list[Page], width: int, height: int, cfg: Config) -> str:
     at a fixed \\pos — lower third by default.
 
     Animation: the page is tiled into consecutive Dialogue events, one per
-    spoken word. Event N shows the full page text but wraps word N in:
-        {\\1c<highlight>\\fscx100\\fscy100\\t(0,pop_ms,\\fscx115\\fscy115)}
-    i.e. recolour + animate scale 100%→115% starting exactly when the word
-    is spoken. {\\r} resets so the following words stay white.
+    spoken word. Event N shows the full page text but wraps word N in the
+    override tags of the chosen preset (see style_word). Because each event
+    starts exactly at its word's timestamp, the effect is sample-accurate.
+
+    The "box" preset additionally emits one layer-0 event per word: the same
+    line with every word invisible (\\alpha&HFF&) except the active one,
+    which is drawn as a fat rounded outline (\\bord) in the highlight colour
+    — fill + outline merge into a CapCut-style pill that sits exactly behind
+    the visible text (identical line metrics), while the text itself rides
+    on layer 1.
     """
     font_size = round(height * cfg.font_scale)
     outline = max(2, round(font_size * 0.085))      # prominent stroke
@@ -383,6 +442,10 @@ Style: Caption,{pick_font(cfg)},{font_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H8
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
 
+    # box preset: pill on layer 0, text on layer 1 (otherwise everything is 0)
+    text_layer = 1 if cfg.animation == "box" else 0
+    box_pad = max(4, round(font_size * 0.28))       # pill padding around glyphs
+
     events: list[str] = []
     for page in pages:
         n = len(page.words)
@@ -396,24 +459,30 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             fad_in = cfg.fade_in_ms if i == 0 else 0
             fad_out = cfg.fade_out_ms if i == n - 1 else 0
             prefix = f"{{\\an5\\pos({pos_x},{pos_y})\\fad({fad_in},{fad_out})}}"
+            times = f"{ass_time(t0)},{ass_time(t1)}"
 
-            # --- assemble the line, highlighting + popping the active word
-            parts: list[str] = []
-            for j, w in enumerate(page.words):
-                token = esc(w.text.upper() if cfg.uppercase else w.text)
-                if j == i:
-                    parts.append(
-                        f"{{\\1c{hl}\\fscx100\\fscy100"
-                        f"\\t(0,{cfg.pop_ms},\\fscx{cfg.pop_scale}\\fscy{cfg.pop_scale})}}"
-                        f"{token}{{\\r}}"
-                    )
-                else:
-                    parts.append(token)
-
+            # --- assemble the line, animating the active word per preset
+            tokens = [esc(w.text.upper() if cfg.uppercase else w.text)
+                      for w in page.words]
+            parts = [style_word(tok, j, i, active, hl, cfg)
+                     for j, tok in enumerate(tokens)]
             events.append(
-                f"Dialogue: 0,{ass_time(t0)},{ass_time(t1)},Caption,,0,0,0,,"
+                f"Dialogue: {text_layer},{times},Caption,,0,0,0,,"
                 f"{prefix}{' '.join(parts)}"
             )
+
+            if cfg.animation == "box":
+                # same line underneath: only the active word is visible, drawn
+                # as a solid fat-outlined shape => rounded pill behind the text
+                pill = [
+                    f"{{\\alpha&H00&\\1c{hl}\\3c{hl}\\bord{box_pad}\\shad0}}{tok}"
+                    if j == i else f"{{\\alpha&HFF&}}{tok}"
+                    for j, tok in enumerate(tokens)
+                ]
+                events.append(
+                    f"Dialogue: 0,{times},Caption,,0,0,0,,"
+                    f"{prefix}{' '.join(pill)}"
+                )
 
     return header + "\n".join(events) + "\n"
 
@@ -476,6 +545,8 @@ def parse_args() -> tuple[Path, Path, Config]:
     p.add_argument("--language", default=None, help="ISO code, e.g. en, es (default: auto)")
     p.add_argument("--device", default="auto", help="auto/cpu/cuda")
     p.add_argument("--position", choices=["lower", "center"], default="lower")
+    p.add_argument("--animation", choices=list(ANIMATIONS), default="pop",
+                   help="active-word animation preset (default pop)")
     p.add_argument("--highlight-color", default="yellow",
                    help=f"{'/'.join(HIGHLIGHT_COLORS)} or #RRGGBB")
     p.add_argument("--font", default=None, help='font family, e.g. "Impact"')
@@ -503,7 +574,8 @@ def parse_args() -> tuple[Path, Path, Config]:
 
     cfg = Config(
         model=a.model, language=a.language, device=a.device,
-        position=a.position, font=a.font, font_scale=a.font_scale,
+        position=a.position, animation=a.animation,
+        font=a.font, font_scale=a.font_scale,
         max_words=a.max_words, pop_scale=a.pop_scale,
         uppercase=not a.no_uppercase, keep_ass=a.keep_ass,
         highlight=HIGHLIGHT_COLORS.get(a.highlight_color.lower(), a.highlight_color),

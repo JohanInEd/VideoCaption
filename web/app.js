@@ -20,6 +20,7 @@ const els = {
   model:      $("#opt-model"),
   language:   $("#opt-language"),
   device:     $("#opt-device"),
+  animation:  $("#opt-animation"),
   font:       $("#opt-font"),
   maxWords:   $("#opt-max-words"),
   popScale:   $("#opt-pop-scale"),
@@ -78,6 +79,7 @@ function currentParams() {
     language:   els.language.value,
     device:     els.device.value,
     position:   positionValue(),
+    animation:  els.animation.value,
     highlight:  highlight,
     font:       els.font.value.trim(),
     font_scale: els.fontScale.value,
@@ -115,12 +117,45 @@ function applyPreviewStyle() {
 });
 applyPreviewStyle();
 
+/* karaoke and box ignore the pop scale — grey the slider out for them */
+function syncAnimUi() {
+  const noPop = ["karaoke", "box"].includes(els.animation.value);
+  els.popScale.disabled = noPop;
+  els.popScale.closest(".opt").classList.toggle("dim", noPop);
+}
+els.animation.addEventListener("change", syncAnimUi);
+syncAnimUi();
+
+/* step the active word every tick, approximating the selected preset */
 setInterval(() => {
   const words = $$(".pv-w");
-  words.forEach(w => { w.style.color = ""; w.style.transform = ""; });
-  const w = words[pvIdx % words.length];
-  w.style.color = hlHex();
-  w.style.transform = `scale(${parseInt(els.popScale.value, 10) / 100})`;
+  const anim = els.animation.value;
+  const idx = pvIdx % words.length;
+  const pop = parseInt(els.popScale.value, 10) / 100;
+  words.forEach((w, j) => {
+    w.className = "pv-w";
+    w.style.color = "";
+    w.style.transform = "";
+    w.style.background = "";
+    w.style.backgroundImage = "";
+    if (anim === "karaoke" && j < idx) w.style.color = hlHex();  // stays filled
+  });
+  const w = words[idx];
+  if (anim === "karaoke") {
+    w.classList.add("kf");
+    w.style.backgroundImage = `linear-gradient(90deg, ${hlHex()} 50%, #fff 50%)`;
+  } else if (anim === "box") {
+    w.classList.add("boxed");
+    w.style.background = hlHex();
+  } else if (anim === "bounce") {
+    w.style.color = hlHex();
+    w.style.setProperty("--pv-pop", pop);
+    w.style.setProperty("--pv-over", pop + 0.15);
+    w.classList.add("bounce");
+  } else {                                       // pop
+    w.style.color = hlHex();
+    w.style.transform = `scale(${pop})`;
+  }
   pvIdx++;
 }, 520);
 
@@ -258,13 +293,18 @@ function buildCard(job) {
   $(".job-name", card).textContent = job.name;
 
   const p = job.params || {};
+  const anim = p.animation || "pop";
   const chipsEl = $(".chips", card);
   chipsEl.append(
     chip("model " + (p.model || "?")),
     chip(p.language ? "lang " + p.language : "auto language"),
     chip(p.position === "center" ? "centered" : "lower third"),
+    chip("anim " + anim),
     chip(p.max_words + " words/page"),
-    chip("pop " + p.pop_scale + "%"),
+  );
+  if (anim === "pop" || anim === "bounce")   // others ignore the pop scale
+    chipsEl.append(chip("pop " + p.pop_scale + "%"));
+  chipsEl.append(
     chip(COLORS[p.highlight] ? p.highlight : p.highlight,
          COLORS[p.highlight] || p.highlight),
   );
